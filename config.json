@@ -1,0 +1,7 @@
+{
+    "token": "YOUR_BOT_TOKEN",
+    "channel_id": -1001234567890,
+    "interval_minutes": 30,
+    "known_tracks": [],
+    "channel_msg_ids": {}
+}

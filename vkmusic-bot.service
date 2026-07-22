@@ -1,0 +1,15 @@
+[Unit]
+Description=VK Music to Telegram Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -u /home/hypertop/vkmusic-bot-public/bot.py
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=15
+WorkingDirectory=/home/hypertop/vkmusic-bot-public
+
+[Install]
+WantedBy=default.target

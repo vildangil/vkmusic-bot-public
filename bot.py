@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import asyncio
+import html
 import json
 import os
 import re
@@ -18,8 +19,10 @@ from vk_api.audio import VkAudio, scrap_ids
 BASE_DIR = Path(__file__).parent
 CONFIG_PATH = BASE_DIR / "config.json"
 COOKIES_FILE = BASE_DIR / "vk_cookies.json"
-SOCKS5_PROXY = "socks5://127.0.0.1:1080"  # set to None if no proxy needed
+SOCKS5_PROXY = "socks5://127.0.0.1:1080"  # set to None to disable proxy
 TRACKS_PER_USER_PAGE = 50
+KEEP_MSG_IDS = set(cfg.get("keep_msg_ids", []))  # message IDs never to delete (configure in config.json)
+LOCAL_DIR = os.path.expanduser("~/vkmusic-local")  # set to None to disable local saves
 
 def load_config():
     if CONFIG_PATH.exists():
@@ -117,8 +120,8 @@ def fetch_metadata(vk_audio):
             tid = f"{t[1]}_{t[0]}"
             tracks.append({
                 "id": tid,
-                "title": t[3],
-                "artist": t[4],
+                "title": html.unescape(t[3]),
+                "artist": html.unescape(t[4]),
                 "duration": t[5],
                 "reload_key": "_".join(ids[i]),
             })
@@ -148,6 +151,9 @@ def get_track_url(http, reload_key, user_id):
     return None
 
 
+def track_info(t):
+    return f"{t['artist']} - {t['title']}"
+
 async def sync(vk_audio, bot):
     global known_tracks, channel_msg_ids
     http = vk_audio._vk.http
@@ -156,10 +162,59 @@ async def sync(vk_audio, bot):
     tracks.reverse()
     current_ids = {t["id"] for t in tracks}
     new_ids = current_ids - known_tracks
+    removed_ids = known_tracks - current_ids
+
+    # Normalize old channel_msg_ids to dict format
+    changed = False
+    for k, v in list(channel_msg_ids.items()):
+        if not isinstance(v, dict):
+            channel_msg_ids[k] = {"msg_id": v}
+            changed = True
+    if changed:
+        cfg["channel_msg_ids"] = channel_msg_ids
+        save_config(cfg)
+
+    # Clean removed tracks
+    for tid in removed_ids:
+        entry = channel_msg_ids.pop(tid, {})
+        msg_id = entry.get("msg_id") if isinstance(entry, dict) else entry
+        if msg_id and msg_id not in KEEP_MSG_IDS:
+            try:
+                await bot.delete_message(cfg["channel_id"], msg_id)
+                print(f"Deleted removed track: {tid} (msg {msg_id})")
+            except Exception:
+                pass
+        known_tracks.discard(tid)
+    if removed_ids:
+        cfg["known_tracks"] = list(known_tracks)
+        cfg["channel_msg_ids"] = channel_msg_ids
+        save_config(cfg)
+
+    # Check for tracks that changed content (VK reuses IDs)
+    for t in tracks:
+        tid = t["id"]
+        entry = channel_msg_ids.get(tid)
+        if entry and isinstance(entry, dict):
+            old_info = entry.get("info")
+            new_info = track_info(t)
+            if old_info is None:
+                entry["info"] = new_info
+            elif old_info != new_info:
+                old_mid = entry.get("msg_id")
+                if old_mid and old_mid not in KEEP_MSG_IDS:
+                    try:
+                        await bot.delete_message(cfg["channel_id"], old_mid)
+                        print(f"Content changed for {tid}: \"{old_info}\" -> \"{new_info}\"")
+                    except Exception:
+                        pass
+                entry["info"] = new_info
+                if old_mid:
+                    new_ids.add(tid)
 
     for t in tracks:
-        if t["id"] in new_ids:
-            print(f"Processing: {t['artist']} - {t['title']} ({t['id']})")
+        tid = t["id"]
+        if tid in new_ids:
+            print(f"Processing: {track_info(t)} ({tid})")
             try:
                 url = get_track_url(http, t["reload_key"], user_id)
             except Exception as e:
@@ -170,8 +225,8 @@ async def sync(vk_audio, bot):
                 try:
                     msg = await download_and_send(bot, t)
                     if msg:
-                        channel_msg_ids[t["id"]] = msg.message_id
-                        known_tracks.add(t["id"])
+                        channel_msg_ids[tid] = {"msg_id": msg.message_id, "info": track_info(t)}
+                        known_tracks.add(tid)
                         cfg["known_tracks"] = list(known_tracks)
                         cfg["channel_msg_ids"] = channel_msg_ids
                         save_config(cfg)
@@ -193,16 +248,28 @@ async def download_and_send(bot, track):
             ["yt-dlp", "-f", "0", "-o", outtmpl, "--no-update", "--no-warnings", track["url"]],
             capture_output=True, timeout=120,
         )
-        ext = "mp3"
-        if r.returncode == 0:
-            for e in ("mp4", "m4a", "mp3", "aac", "ogg", "opus", "webm"):
-                p = path.rsplit(".", 1)[0] + "." + e
-                if os.path.exists(p):
-                    path = p
-                    break
-        if r.returncode != 0 or not os.path.exists(path) or os.path.getsize(path) < 1000:
+        if r.returncode != 0:
             print(f"Download failed for {track['title']}: {r.stderr.decode()[:200] if r.stderr else ''}")
             return None
+
+        mp4_path = path.rsplit(".", 1)[0] + ".mp4"
+        mp3_path = mp4_path.replace(".mp4", ".mp3")
+
+        if not os.path.exists(mp4_path):
+            print(f"mp4 not found for {track['title']}")
+            return None
+
+        r2 = subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-i", mp4_path,
+             "-codec:a", "libmp3lame", "-q:a", "2", mp3_path],
+            capture_output=True, timeout=120,
+        )
+        if r2.returncode != 0 or not os.path.exists(mp3_path) or os.path.getsize(mp3_path) < 1000:
+            print(f"Convert failed for {track['title']}: {r2.stderr.decode()[:200] if r2.stderr else ''}")
+            return None
+
+        os.remove(mp4_path)
+        path = mp3_path
         audio = FSInputFile(path)
         caption = f"{track['artist']} \u2014 {track['title']}"
         msg = await bot.send_audio(
@@ -210,6 +277,12 @@ async def download_and_send(bot, track):
             title=track["title"], performer=track["artist"],
             duration=track["duration"],
         )
+        if LOCAL_DIR:
+            os.makedirs(LOCAL_DIR, exist_ok=True)
+            dest = os.path.join(LOCAL_DIR, os.path.basename(path))
+            if not os.path.exists(dest):
+                shutil.copy2(path, dest)
+                print(f"Saved local copy: {dest}")
         return msg
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
